@@ -1,108 +1,80 @@
 import json
-import ollama
+import urllib.request
+import urllib.error
 
-def analyze_page_elements(elements_list, task_context):
+OLLAMA_URL = "http://localhost:11434/api/chat"
+
+def clean_html_for_llm(html_content):
     """
-    Sends the interactive web elements to the local Ollama LLM 
-    and asks it to find the required inputs for registration.
+    Strips away scripts, styles, and heavy clutter from the DOM,
+    leaving only interactive interactive input forms, buttons, and context tags.
+    This saves massive amounts of LLM context window tokens.
     """
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html_content, "html.parser")
     
-    # 1. Construct a highly specific prompt instructing the local model to output ONLY JSON
-    prompt = f"""
-    You are an AI web automation routing agent. Your job is to analyze a list of interactive HTML elements and identify the selectors needed to fill out a registration form.
+    # Remove useless heavy tags
+    for tag in soup(["script", "style", "svg", "path", "head", "meta", "noscript", "header", "footer"]):
+        tag.decompose()
+        
+    # Extract structural form and interactive layouts
+    interactive_elements = []
+    for elem in soup.find_all(['form', 'input', 'textarea', 'button', 'a']):
+        # Clean attributes to minimize size
+        attrs = {k: v for k, v in elem.attrs.items() if k in ['id', 'class', 'name', 'type', 'placeholder', 'href']}
+        elem.attrs = attrs
+        interactive_elements.append(str(elem))
+        
+    return "\n".join(interactive_elements[:150]) # Cap text to prevent token overflows
 
-    Target Task Goal: Register an account using Username: "{task_context['username']}" and Password: "{task_context['password']}".
-
-    Here is the list of interactive elements found on the web page:
-    {json.dumps(elements_list, indent=2)}
-
-    Analyze the elements and identify:
-    1. The element identifier for the Username/Email field.
-    2. The element identifier for the Password field.
-    3. The element identifier for the Submit/Register button.
-
-    Output your response in raw JSON format matching this EXACT structure. Do not include markdown code blocks, conversational filler, or explanations.
-    {{
-        "username_selector": "the exact selector value",
-        "password_selector": "the exact selector value",
-        "submit_selector": "the exact selector value"
-    }}
+def analyze_page_elements(html_snapshot, context_mode="login"):
     """
-
+    Sends the stripped DOM snippet to the local Ollama instance 
+    and requests a deterministic JSON execution map.
+    """
+    cleaned_dom = clean_html_for_llm(html_snapshot)
+    
+    system_prompt = (
+        "You are an expert RPA automation engine. Analyze the provided HTML interactive elements "
+        "and isolate the exact CSS Selectors needed to perform operations. "
+        "You MUST respond with raw JSON matching this structure exactly: "
+        '{"username_field": "css_selector", "password_field": "css_selector", "submit_button": "css_selector"}. '
+        "Do not include any Markdown, conversational prose, or backticks. Only pure valid JSON."
+    )
+    
+    user_prompt = f"Context Execution Mode: {context_mode}\n\nHTML Code Snippet:\n{cleaned_dom}"
+    
+    payload = {
+        "model": "qwen2.5:7b",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        "stream": False,
+        "options": {
+            "temperature": 0.0 # Force maximum determinism
+        }
+    }
+    
     try:
-        # 2. Call the local Ollama instance
-        response = ollama.generate(
-            model='qwen2.5:7b',
-            prompt=prompt,
-            options={
-                "temperature": 0.0 # Force deterministic, logical choices instead of creative ones
-            }
-        )
+        data = json.dumps(payload).encode('utf-8')
+        req = urllib.request.Request(OLLAMA_URL, data=data, headers={'Content-Type': 'application/json'})
         
-        # 3. Parse and return the AI's decision
-        raw_output = response['response'].strip()
-        
-        # Clean up common LLM markdown wrappers if the model accidentally included them
-        if raw_output.startswith("```json"):
-            raw_output = raw_output.replace("```json", "").replace("```", "").strip()
+        with urllib.request.urlopen(req, timeout=30) as response:
+            res_body = json.loads(response.read().decode('utf-8'))
+            raw_text = res_body['message']['content'].strip()
             
-        ai_decision = json.loads(raw_output)
-        return ai_decision
-
+            # Sanitization logic in case the LLM wrapped it in markdown code blocks
+            if "```json" in raw_text:
+                raw_text = raw_text.split("```json")[1].split("```")[0].strip()
+            elif "```" in raw_text:
+                raw_text = raw_text.split("```")[1].split("```")[0].strip()
+                
+            return json.loads(raw_text)
+            
+    except urllib.error.URLError as e:
+        print(f"[X] AI Brain Error: Cannot connect to Ollama. Is it running? ({e})")
     except Exception as e:
-        print(f"[X] AI Brain Error: Failed to parse model response. Details: {e}")
-        return None
-    
-# Add this import to the top of your browser_agent.py script
-from ai_brain import analyze_page_elements
-
-# ... [Inside your Phase 2 browser loop, right after page.goto() succeeds] ...
-
-print("[*] Page loaded. Extracting interactive fields for AI analysis...")
-
-# 1. Use JavaScript execution to harvest all input fields and buttons from the webpage DOM
-interactive_elements = await page.evaluate('''() => {
-    const fields = [];
-    document.querySelectorAll('input, button, textarea, select').forEach((el, index) => {
-        fields.push({
-            index: index,
-            tag: el.tagName.toLowerCase(),
-            type: el.type || '',
-            id: el.id || '',
-            name: el.name || '',
-            placeholder: el.placeholder || '',
-            text: el.innerText || el.value || ''
-        });
-    });
-    return fields.filter(f => f.type !== 'hidden'); // Exclude hidden tracking tokens
-}''')
-
-# 2. Package context tokens to feed into the prompt
-task_context = {
-    "username": username,
-    "password": password
-}
-
-# 3. Call the local AI Brain module
-ai_actions = analyze_page_elements(interactive_elements, task_context)
-
-if ai_actions:
-    print(f"[✓] AI Analysis Complete. Actions Decided: {ai_actions}")
-    
-    # 4. Execute the AI's tactical decisions dynamically using Playwright
-    try:
-        # Construct dynamic CSS selector strings based on what the AI matched (ID, Name, or Attribute)
-        def build_selector(data):
-            if data.get('id'): return f"#{data['id']}"
-            if data.get('name'): return f"[name='{data['name']}']"
-            return None
-
-        # Execute typing workflows
-        # (Real world requires matching selectors cleaner, this shows the dynamic hook execution)
-        print(f"[*] AI is typing username into target node...")
-        # Example execution: await page.fill(ui_selector, username)
+        print(f"[X] AI Brain Parsing Error: Failed to evaluate response schema. ({e})")
         
-    except Exception as interaction_error:
-        print(f"[X] Execution of AI commands failed: {interaction_error}")
-else:
-    print("[X] AI failed to extract recognizable registration fields from this DOM layout.")
+    return {}

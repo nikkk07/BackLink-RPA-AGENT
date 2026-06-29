@@ -1,0 +1,13 @@
+# Databases
+*.db
+*.sqlite3
+
+# Credentials & Environment
+.env
+browser_state.json
+
+# Python Environment
+__pycache__/
+*.pyc
+venv/
+.env/
